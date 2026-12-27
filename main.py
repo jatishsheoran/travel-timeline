@@ -1,4 +1,5 @@
-import argparse,hashlib,math,os,subprocess
+import argparse,hashlib,json,math,os,subprocess
+from datetime import datetime
 import numpy as np, cv2
 from PIL import Image,ImageDraw,ImageFont
 import config as C
@@ -24,7 +25,7 @@ for l in legs:
 TOTAL=C.DURATION*C.FPS
 n_in,n_out=C.INTRO*C.FPS,(C.OUTRO+C.HOLD)*C.FPS
 n=TOTAL-n_in-n_out
-w=np.array([l["km"]**.4 for l in legs]); edge=np.r_[0,np.cumsum(w)]/w.sum()*n
+w=np.array([l["km"]**.4*(1 if l["mode"]=="road" else 4) for l in legs]); edge=np.r_[0,np.cumsum(w)]/w.sum()*n   # flights and trains move slower
 
 def box(pts,minspan):
     lo,hi=pts.min(0),pts.max(0)
@@ -50,6 +51,29 @@ F_KM,F_DATE,F_TITLE,F_LAB,F_SMALL=map(font,(C.FONT_KM,42,58,C.FONT_LABEL,24))
 def text(d,xy,s,f,anchor="mm"):
     d.text(xy,s,font=f,fill="white",anchor=anchor,stroke_width=3,stroke_fill=(0,0,0))
 
+ICON_W=230                                           # vehicle width in pixels
+SHEET=Image.open("assets/vehicles.png").convert("RGBA")   # 7 vehicles x 30 frames, 240x110 each
+ROWS={"IN_PASSENGER_VEHICLE":2,"IN_VEHICLE":0,"MOTORCYCLING":1,"IN_BUS":2,"IN_TRAIN":3,
+      "IN_SUBWAY":3,"FLYING":4,"CYCLING":5,"WALKING":6}
+KIND={datetime.fromisoformat(s["startTime"]):s["activity"].get("topCandidate",{}).get("type")
+      for s in json.load(open(args.timeline,encoding="utf-8"))["semanticSegments"] if "activity" in s}
+
+def vehicle(img,xy,ang,kind,i):
+    row=ROWS.get(kind)
+    if row is None:                                    # unknown activity: plain dot
+        cv2.circle(img,tuple(xy.astype(int)),C.MARKER_R,(255,255,255),-1,cv2.LINE_AA); return
+    f=i%30
+    s=SHEET.crop((f*240,row*110,(f+1)*240,(row+1)*110)).resize((ICON_W,ICON_W*110//240),Image.LANCZOS)
+    west=math.cos(ang)<0
+    if west: s=s.transpose(Image.FLIP_LEFT_RIGHT)      # face the direction of travel
+    if row==4:                                         # plane: gentle tilt and float
+        tilt=math.degrees(math.asin(-math.sin(ang)))*.35
+        s=s.rotate(-tilt if west else tilt,Image.BICUBIC,expand=True)
+        xy=xy+(0,6*math.sin(i*2*math.pi/90))
+    base=Image.fromarray(img)
+    base.paste(s,(int(xy[0]-s.width/2),int(xy[1]-s.height*.6)),s)
+    img[:]=np.array(base)
+
 def frame(i):
     j=min(max(i-n_in,0),n-1)
     if i<n_in: c=mix(wide,cam[0],i/n_in)
@@ -59,7 +83,7 @@ def frame(i):
     img=np.array(view(cx,cy,span))
     scr=lambda p:((p-(cx,cy))/span*C.W+(C.W/2,C.H/2))
     pos=-1 if i<n_in else n if i>=n_in+n else j+1
-    over=img.copy(); dist=0; head=None; when=legs[0]["t"]
+    over=img.copy(); dist=0; head=None; when=legs[0]["t"]; ang=0; kind=None
     for m,l in enumerate(legs):
         if pos<=edge[m]: break
         u=min(1,(pos-edge[m])/(edge[m+1]-edge[m]))
@@ -67,13 +91,16 @@ def frame(i):
         tip=np.array([np.interp(s,l["cum"],l["p"][:,a]) for a in (0,1)])
         line=(scr(np.vstack([keep,tip]))*16).astype(np.int32)
         cv2.polylines(over,[line],False,C.ROUTE_COLORS[l["mode"]],C.ROUTE_WIDTH,cv2.LINE_AA,4)
-        dist+=l["km"]*u; head=scr(tip); when=l["t"]
+        dist+=l["km"]*u; head=scr(tip); when=l["t"]; kind=KIND.get(l["t"])
+        a,b=(np.array([np.interp(v,l["cum"],l["p"][:,k]) for k in (0,1)])
+             for v in (max(0,s-.08*l["cum"][-1]),min(l["cum"][-1],s+.08*l["cum"][-1])))
+        ang=math.atan2(b[1]-a[1],b[0]-a[0])
     img=cv2.addWeighted(over,.85,img,.15,0)
     if head is not None and i<n_in+n:
         glow=img.copy(); xy=tuple(head.astype(int))
         cv2.circle(glow,xy,int(C.MARKER_R*(2.6+.5*math.sin(i/5))),(255,255,255),-1,cv2.LINE_AA)
         img=cv2.addWeighted(glow,.3,img,.7,0)
-        cv2.circle(img,xy,C.MARKER_R,(255,255,255),-1,cv2.LINE_AA)
+        vehicle(img,head,ang,kind,i)
     im=Image.fromarray(img); d=ImageDraw.Draw(im)
     used=[(0,0,C.W,430)]; shown=0
     for name,_,first,p in places:
@@ -103,7 +130,7 @@ if args.stills:
     for i in (n_in//2,n_in+n//2,TOTAL-2*C.FPS): frame(i).save(f"output/still_{i}.jpg")
     raise SystemExit
 # resume cache is keyed to data + code + settings
-key=b"".join(open(f,"rb").read() for f in (args.timeline,"config.py","main.py","mapping/satellite_map.py","data/timeline_processor.py"))
+key=b"".join(open(f,"rb").read() for f in (args.timeline,"config.py","main.py","mapping/satellite_map.py","data/timeline_processor.py","assets/vehicles.png"))
 fd="cache/frames_"+hashlib.md5(key+C.PROVIDER.encode()).hexdigest()[:10]; os.makedirs(fd,exist_ok=True)
 for i in range(TOTAL):
     f=f"{fd}/{i:05d}.jpg"
